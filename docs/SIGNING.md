@@ -1,11 +1,35 @@
 # 签名（SignPath Foundation）
 
+> **状态：2026-11-21 申请被拒。** 理由不是代码，是**公信力**：基金会只接"已经有相当知名度和
+> 社区使用量"的项目（GitHub star / fork / 第三方文章 / 社区讨论 / 机构背书），本仓库当时
+> 刚建、零下载。对方明确说愿意在项目获得更多关注后重新审核。
+>
+> 他们同时给了付费入口：<https://docs.signpath.io/change-subscription>。
+> 别急着花这个钱 —— 见下方「现在的选择」。
+>
+> 已经做完、继续有效的部分：CI 构建、`native-manifest.json` 校验、发版、插件端的
+> SAC 检测与降级提示全都照常工作；等哪天签发下来了，只要填三个 secret + 一个变量就能接上。
+
 本项目的原生引擎 EXE 由 [SignPath Foundation](https://signpath.org/) 免费签名。
 这份文件只写**要准备什么、要填什么、怎么验**；构建本身见 [NATIVE.md](NATIVE.md)。
 
 为什么必须签名：Windows 11 的 Smart App Control 没有按应用放行的白名单，
 只放行"微软判定安全"或"受信任根证书签过名"的程序。自己用 `csc.exe` 编的没有签名，
 在那样的机器上会被直接拦掉（详见 [NATIVE.md](NATIVE.md#为什么需要签名)）。
+
+## 现在的选择
+
+| 路子 | 实际门槛 | 钱 |
+| --- | --- | --- |
+| **先不签，那台机器关掉 SAC** | 关掉之后**可以再打开**（微软支持页：*Recent Windows updates allow Smart App Control to be re-enabled without requiring a clean installation*）。插件设置里那行红字已经给了直达入口 | 0 |
+| 等 SignPath 重申 | 得先有 star / fork / 别人写的文章 / 社区讨论 | 0 |
+| [Azure Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)（原 Trusted Signing）Basic | **个人**只有**美国 / 加拿大**能过 Public Trust 身份验证；组织才认日本等地区 —— 没有法人实体就没戏。$9.99/月，5000 签名/月 | ~¥75/月 |
+| Certum 等 CA 的个人证书 | 个人可申请（要身份证件核验），云签名版按年卖；非 EV 证书在 SmartScreen 上从零声誉开始 | 几百元/年 |
+| SignPath 商业订阅 | 无 | 见其定价页 |
+
+**建议**：不花钱。受影响的机器点设置里那个【SAC设置】把 SAC 关掉（随时能再开），
+功能立刻全恢复，**不用重编任何 EXE**（SAC 只在执行时拦，从不删文件）。
+项目继续做，等有真实使用量了再申一次 Foundation。
 
 ## 申请前，仓库这边要满足的
 
@@ -149,9 +173,11 @@ Get-AuthenticodeSignature .\dshcw-capture.exe | Format-List Status, SignerCertif
 没签名的那次 Release 里 `"signed": false`，插件在 Smart App Control 开着的机器上**会拒收**
 （下载了也跑不起来），转而本机编译并提示关 SAC。
 
-## 还没做
+## 进度
 
-- [ ] 打第一个 `v*` 标签、发一次 Release（申请 SignPath 要有可下载的版本）
-- [ ] 提交 SignPath Foundation 申请
+- [x] 打第一个 `v*` 标签、发一次 Release（`v0.3.0`，未签名、带清单）
+- [x] 提交 SignPath Foundation 申请（2026-11-21，附英文逐栏答案）
+- [x] 装 SignPath GitHub App
+- [ ] 申请被拒 → 攒使用量后重申（或改用付费证书）
 - [ ] 批准后填上面的变量与 secrets
 - [ ] 发第一个签过名的版本

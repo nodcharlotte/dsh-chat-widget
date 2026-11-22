@@ -24,6 +24,8 @@ Windows 11 的 **智能应用控制（Smart App Control，SAC）** 只放行两�
 所以本机 `csc.exe` 当场编出来的 EXE 在开了 SAC 的机器上会被直接拦掉，
 Windows 安全中心报「此应用的一部分已被阻止…因为我们无法确认谁发布了它」。
 
+好消息是**关掉 SAC 是可逆的**：微软支持页写明，最近的 Windows 更新允许在 Windows 安全中心里把 Smart App Control 重新打开，不用重装系统。
+
 插件对此的处理（`host/native-build.js`）：
 
 1. 先读注册表判断 SAC 是否开着（`VerifiedAndReputablePolicyState`，0 关 / 1 强制 / 2 评估）；
