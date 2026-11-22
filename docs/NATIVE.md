@@ -52,9 +52,10 @@ Windows 安全中心报「此应用的一部分已被阻止…因为我们无法
 
 1. 先读注册表判断 SAC 是否开着（`VerifiedAndReputablePolicyState`，0 关 / 1 强制 / 2 评估）；
 2. **没开** → 照旧本机 `csc.exe` 编译，约 0.4 秒，不联网；
-3. **开着** → 从本仓库的 GitHub Release 下载**已签名**的预编译产物，逐个核对清单里的 sha256；
-4. **下载失败** → 退回本机编译，同时在 OCR / ASR / 窗口监测 三处小字里说明原因，
-   并给一个跳到「Windows 安全中心 → 应用和浏览器控制」的入口。
+3. **开着** → 目前**没有签名产物可用**（SignPath 申请被拒，见 [SIGNING.md](SIGNING.md)），
+   下载到的 Release 清单是 `"signed": false`，插件会拒收，直接退回本机编译，同样会被拦；
+4. 于是在 OCR / ASR / 窗口监测 三处小字里说明原因，并给一个跳到
+   「Windows 安全中心 → 应用和浏览器控制」的入口，关掉 SAC 即可恢复。
 
 ## Release 里有什么
 
@@ -73,7 +74,7 @@ native-manifest.json
 ```json
 {
   "version": "v0.3.0",
-  "signed": true,
+  "signed": false,
   "files": {
     "dshcw-capture.exe": "<sha256>",
     "...": "..."
@@ -82,7 +83,8 @@ native-manifest.json
 ```
 
 插件只认清单里列了、且哈希对得上的文件；对不上就不落盘，退回本机编译。
-`signed` 是 CI 打的标记，告诉插件这批产物过没过 SignPath ——
+`signed` 是 CI 打的标记，告诉插件这批产物过没过代码签名。**目前没有签名渠道**
+（SignPath 申请被拒），所以发出来的一律是 `false`；
 **SAC 开着的机器直接拒收 `signed: false` 的清单**，因为未签名的文件下载下来也跑不起来，
 不如当场退回本机编译、把「关掉 SAC」的提示显示出来。
 

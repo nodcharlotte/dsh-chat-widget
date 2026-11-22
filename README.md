@@ -65,17 +65,17 @@ dsh plugin --profile web add "<本目录的绝对路径>"
 运行时编成 EXE（早期是运行时生成的 `.ps1`，会被 Defender 的 AMSI 判成恶意脚本）。
 
 - **Smart App Control 没开**（默认状态）→ 第一次用到时用系统自带的 `csc.exe` 当场编译，约 0.4 秒，不联网
-- **开着** → 它只放行签过名的程序，本机编的 EXE 会被拦掉。这时插件从本仓库的
-  GitHub Release 下载**已签名**的预编译产物，逐个核对 `native-manifest.json` 里的 sha256；
-  下载失败就退回本机编译，并在设置里 OCR / ASR / 窗口监测 三处说明原因，
-  给一个跳到「Windows 安全中心 → 应用和浏览器控制」的入口
+- **开着** → 它只放行签过名的程序，本机编的 EXE 会被拦掉。**目前没有签名产物**：
+  SignPath Foundation 的免费签名申请 2026-11-21 被拒（理由是没有社区使用量），个人也拿不到
+  便宜的代码签名证书。所以这种情况下四个引擎都跑不起来——设置里会说明原因，并给出
+  「Windows 安全中心 → 应用和浏览器控制」的直达入口，关掉 SAC 即可（随时能再打开）
 
 四个引擎都不联网、不写注册表、不提权，只做截图、OCR、录扬声器音轨、盯前台窗口这四件事。
-构建与签名流程（由 [SignPath Foundation](https://signpath.org/) 提供签名）见 [docs/NATIVE.md](docs/NATIVE.md)。
+构建与签名现状的完整记录见 [docs/NATIVE.md](docs/NATIVE.md) 与 [docs/SIGNING.md](docs/SIGNING.md)。
 
-> This project uses the [SignPath Foundation](https://signpath.org/) for code signing of its
-> native binaries. Builds published before the onboarding completes are unsigned; check the
-> `signed` field in `native-manifest.json`.
+> All native binaries are built from source in this repository. None of them is code-signed:
+> the SignPath Foundation application was declined, so releases ship unsigned binaries and
+> Smart App Control users must disable SAC or build/sign the engines themselves.
 
 ## 桌宠
 
