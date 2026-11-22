@@ -24,7 +24,7 @@
  * @module @local/chat-widget/host/native-build
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { get as httpsGet } from 'node:https';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -32,6 +32,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { dshHomePath } from './home.js';
+import { MTA_ARG, POWERSHELL_ARGS, scriptFile, scriptState, writeScript } from './native-script.js';
 
 /** 插件根目录（本文件在 host/ 下）。 */
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -158,6 +159,11 @@ export async function fetchWinmds(logger) {
  * @returns {boolean} 可直接用。
  */
 export function ocrEngineReady() {
+  // 脚本模式：OCR 脚本在（且比源码新）就算就绪
+  if (readMode()?.mode === 'script') {
+    const st = scriptState(scriptFile(nativeDir(), 'capture', true), join(SOURCE_DIR, 'CaptureEngine.cs'));
+    return st.present === true && st.fresh === true;
+  }
   // 编好的 exe 运行期**不需要** winmd（winmd 只在编译时用），所以这里不查 winmdRefs()。
   // 查了会导致"删了契约包 → 明明有 exe 却判没就绪、点滑块又去重新编译"。
   //
@@ -190,6 +196,136 @@ const SOURCES = {
   audio: 'AudioEngine.cs',
   watch: 'WindowWatch.cs',
 };
+
+/** 脚本模式里 `Add-Type` 要引用的程序集（WinRT 那几个按需追加）。 */
+const REFS = {
+  capture: ['System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll'],
+  audio: ['System.dll', 'System.Core.dll'],
+  watch: ['System.dll', 'System.Core.dll'],
+};
+
+/** 脚本模式里要调用的类型名（就是各 `.cs` 里的入口类）。 */
+const CLASSES = {
+  capture: 'Program',
+  audio: 'Program',
+  watch: 'WindowWatch',
+};
+
+/**
+ * 这台机器最终固定用哪条腿。
+ *
+ * 新机器第一次用到引擎时探一次：脚本 → EXE → 都不行就 `blocked`
+ * （`blocked` 时界面显示"信得过就临时关掉 SAC"）。探完写盘，之后不再重复。
+ */
+const MODE_FILE = 'engine-mode.json';
+
+/**
+ * 读已固定的运行方式。
+ *
+ * @returns {{mode: 'script'|'exe'|'blocked', at?: number, detail?: string}|null} 没探过是 null。
+ */
+function readMode() {
+  try {
+    const parsed = JSON.parse(readFileSync(join(nativeDir(), MODE_FILE), 'utf8'));
+    if (parsed === null || typeof parsed !== 'object') return null;
+    if (parsed.mode !== 'script' && parsed.mode !== 'exe' && parsed.mode !== 'blocked') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 把运行方式固定下来。
+ *
+ * @param {'script'|'exe'|'blocked'} mode - 用哪条腿。
+ * @param {string} [detail] - 为什么（日志/排错用）。
+ * @param {object} [logger] - 日志器。
+ * @returns {{mode: string, at: number, detail: string}} 记下来的内容。
+ */
+function saveMode(mode, detail, logger) {
+  const payload = { mode, at: Date.now(), detail: String(detail ?? '') };
+  try {
+    mkdirSync(nativeDir(), { recursive: true });
+    writeFileSync(join(nativeDir(), MODE_FILE), `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  } catch (error) {
+    logger?.warn?.(`chat-widget: 记运行方式失败：${String(error)}`);
+  }
+  logger?.info?.(`chat-widget: 引擎运行方式定为 ${mode}${payload.detail === '' ? '' : `（${payload.detail}）`}`);
+  return payload;
+}
+
+/**
+ * 探针：用截图引擎的 `-Probe` 试脚本。
+ *
+ * 挑它是因为它**最像恶意脚本**（截屏 + 编码 + 存盘），Defender 要咬也是先咬它；
+ * 它又是唯一一个"报一行就退出"的引擎，几十毫秒就能出结论。
+ *
+ * @param {object} [logger] - 日志器。
+ * @returns {{ok: boolean, detail: string}} 结果。
+ */
+function probeScript(logger) {
+  const sourcePath = join(SOURCE_DIR, 'CaptureEngine.cs');
+  const outPath = scriptFile(nativeDir(), 'capture', false);
+  const wrote = writeScript({ outPath, sourcePath, className: 'Program', refs: REFS.capture.slice(), defines: [] });
+  if (wrote.ok !== true) return { ok: false, detail: String(wrote.error ?? '写脚本失败') };
+
+  const result = spawnSync(
+    'powershell.exe',
+    [...POWERSHELL_ARGS, '-File', outPath, '-Probe', '-OcrEnabled', '0'],
+    { windowsHide: true, encoding: 'utf8', timeout: 30000 },
+  );
+  // 脚本被 Defender 收走：文件都没了，这条路作废
+  if (existsSync(outPath) !== true) return { ok: false, detail: '脚本文件被删了（Defender？）' };
+  const stdout = String(result.stdout ?? '');
+  if (result.status === 0 && stdout.includes('"ready"')) {
+    logger?.info?.('chat-widget: 脚本方式可用（SAC 不拦脚本）');
+    return { ok: true, detail: '' };
+  }
+  const tail = `${String(result.stderr ?? '').trim()}\n${stdout.trim()}`
+    .split(/\r?\n/).map((one) => one.trim()).filter((one) => one !== '').slice(-2).join(' / ');
+  return { ok: false, detail: tail === '' ? `powershell 退出码 ${String(result.status)}` : tail };
+}
+
+/**
+ * 探针：能不能跑编译出来的 EXE（SAC 拦未签名二进制时这里会立刻失败）。
+ *
+ * @param {object} [logger] - 日志器。
+ * @returns {{ok: boolean, detail: string}} 结果。
+ */
+function probeExe(logger) {
+  const built = ensureExe({ target: 'capture', wantOcr: false, logger });
+  if (built.ok !== true) return { ok: false, detail: String(built.error ?? '编译失败') };
+  const result = spawnSync(built.exe, ['-Probe', '-OcrEnabled', '0'], {
+    windowsHide: true, encoding: 'utf8', timeout: 30000,
+  });
+  const stdout = String(result.stdout ?? '');
+  if (result.status === 0 && stdout.includes('"ready"')) {
+    logger?.info?.('chat-widget: 编译的 EXE 能正常启动');
+    return { ok: true, detail: '' };
+  }
+  const tail = `${String(result.stderr ?? '').trim()}\n${stdout.trim()}`
+    .split(/\r?\n/).map((one) => one.trim()).filter((one) => one !== '').slice(-2).join(' / ');
+  return { ok: false, detail: tail === '' ? `EXE 退出码 ${String(result.status)}` : tail };
+}
+
+/**
+ * 新机器第一次用：探出这台机器该用哪条腿，并固定下来。
+ *
+ * @param {object} [logger] - 日志器。
+ * @returns {{mode: 'script'|'exe'|'blocked', at: number, detail: string}} 结果。
+ */
+function resolveMode({ logger } = {}) {
+  const viaScript = probeScript(logger);
+  if (viaScript.ok === true) return saveMode('script', '', logger);
+
+  logger?.warn?.(`chat-widget: 脚本方式不可用（${viaScript.detail}），改试编译的 EXE`);
+  const viaExe = probeExe(logger);
+  if (viaExe.ok === true) return saveMode('exe', '', logger);
+
+  logger?.warn?.(`chat-widget: EXE 也起不来（${viaExe.detail}），本机大概是被 Smart App Control 拦了`);
+  return saveMode('blocked', `${viaScript.detail} / ${viaExe.detail}`, logger);
+}
 
 /**
  * ## 无签名 EXE 与智能应用控制（SAC）
@@ -460,6 +596,8 @@ export async function fetchPrebuilt(logger) {
  */
 export function prefetchPrebuilt(logger) {
   if (prebuiltAttempt.inFlight === true || prebuiltAttempt.done === true) return;
+  // 脚本模式根本不需要 EXE（SAC 不拦脚本），别白下载
+  if (readMode()?.mode === 'script') return;
   // SAC 没开就不必拉：本机编译的产物本来就能跑
   if (sacState().state !== 'on') return;
   prebuiltAttempt.inFlight = true;
@@ -625,23 +763,74 @@ export function compileEngine({ target, withOcr = false, logger }) {
 }
 
 /**
- * 确保某个引擎可用（编译过就直接用）。
+ * 确保某个引擎可用。
+ *
+ * **新机器第一次用**时按这个顺序探一次，探到的结果落盘固定下来（`engine-mode.json`）：
+ *
+ *   1. 先用**脚本**跑（SAC 不拦脚本）→ 能用就一直用脚本；
+ *   2. 脚本文件被删/跑不起来（Defender 的启发式咬了）→ 编 EXE；
+ *   3. EXE 一启动就挂（SAC 拦未签名二进制）→ 记成 `blocked`，
+ *      界面把"信得过就临时关掉 SAC"那三行显示出来。
+ *
+ * 之后每次直接用固定下来的方式，不再重复探测。
  *
  * @param {object} options - 参数。
- * @param {'capture'|'audio'} options.target - 哪个引擎。
+ * @param {'capture'|'audio'|'watch'} options.target - 哪个引擎。
  * @param {boolean} [options.wantOcr] - capture 专用：希望带 OCR（没 SDK 会退成不带 OCR 的）。
  * @param {object} [options.logger] - 日志器。
- * @returns {{ok: boolean, exe: string, ocr: string, error?: string}} 结果；`ocr` 是 `ok`/`missing-sdk`/`off`。
+ * @returns {{ok: boolean, mode: string, exe: string, script: string, ocr: string, error?: string}} 结果。
  */
 export function ensureEngine({ target, wantOcr = false, logger }) {
+  const recorded = readMode();
+  // `blocked` 不是永久的：用户把 SAC 关掉之后要能自己恢复，所以环境变了就重探
+  const stale = recorded === null
+    || (recorded.mode === 'blocked' && sacState().state !== 'on');
+  const chosen = stale === true ? resolveMode({ logger }) : recorded;
+
+  if (chosen.mode === 'blocked') {
+    return { ok: false, mode: 'blocked', target, exe: '', script: '', ocr: wantOcr === true ? 'error' : 'off', error: 'sac-blocked' };
+  }
+
+  if (chosen.mode === 'script') {
+    const ensured = ensureScript({ target, wantOcr, logger });
+    if (ensured.ok === true) {
+      return { ok: true, mode: 'script', target, exe: '', script: ensured.path, ocr: wantOcr === true ? 'ok' : 'off' };
+    }
+    // 只是"这台机器编不出 OCR"（没 winmd），跟"脚本这条路不通"是两件事：
+    // 退回**不带 OCR 的脚本**，别把整台机器钉到 EXE 上
+    if (ensured.error === 'missing-sdk' && wantOcr === true) {
+      const plain = ensureScript({ target, wantOcr: false, logger });
+      if (plain.ok === true) {
+        return { ok: true, mode: 'script', target, exe: '', script: plain.path, ocr: 'missing-sdk' };
+      }
+    }
+    // 脚本没了/写不出来：这台机器上脚本这条路不通，改回 EXE 并改掉固定模式
+    logger?.warn?.(`chat-widget: 脚本方式不可用（${String(ensured.error ?? '')}），改用编译的 EXE`);
+    saveMode('exe', `脚本失效：${String(ensured.error ?? '')}`, logger);
+  }
+
+  const built = ensureExe({ target, wantOcr, logger });
+  return { ...built, target };
+}
+
+/**
+ * 编译产物那条腿（原来 `ensureEngine` 的全部逻辑）。
+ *
+ * @param {object} options - 参数。
+ * @param {'capture'|'audio'|'watch'} options.target - 引擎。
+ * @param {boolean} [options.wantOcr] - 要不要带 OCR。
+ * @param {object} [options.logger] - 日志器。
+ * @returns {{ok: boolean, mode: string, exe: string, script: string, ocr: string, error?: string}} 结果。
+ */
+function ensureExe({ target, wantOcr = false, logger }) {
   const outDir = nativeDir();
   const plain = join(outDir, OUTPUTS[target]);
   const plainFresh = usableEngine(target, OUTPUTS[target], plain);
 
   if (target === 'audio' || target === 'watch') {
-    if (plainFresh === true) return { ok: true, exe: plain, ocr: 'off' };
+    if (plainFresh === true) return { ok: true, mode: 'exe', exe: plain, script: '', ocr: 'off' };
     const built = compileEngine({ target, logger });
-    return { ok: built.ok === true, exe: built.exe, ocr: 'off', error: built.error };
+    return { ok: built.ok === true, mode: 'exe', exe: built.exe, script: '', ocr: 'off', error: built.error };
   }
 
   const withOcrExe = join(outDir, 'dshcw-capture-ocr.exe');
@@ -649,21 +838,91 @@ export function ensureEngine({ target, wantOcr = false, logger }) {
 
   // 要 OCR：优先用现成的带 OCR 产物；没有就试着编
   if (wantOcr === true) {
-    if (ocrFresh === true) return { ok: true, exe: withOcrExe, ocr: 'ok' };
+    if (ocrFresh === true) return { ok: true, mode: 'exe', exe: withOcrExe, script: '', ocr: 'ok' };
     const built = compileEngine({ target, withOcr: true, logger });
-    if (built.ok === true) return { ok: true, exe: built.exe, ocr: 'ok' };
+    if (built.ok === true) return { ok: true, mode: 'exe', exe: built.exe, script: '', ocr: 'ok' };
     if (built.error === 'missing-sdk') {
       // 没 SDK：退成不带 OCR 的，截图照跑，状态告诉界面
-      if (plainFresh === true) return { ok: true, exe: plain, ocr: 'missing-sdk' };
+      if (plainFresh === true) return { ok: true, mode: 'exe', exe: plain, script: '', ocr: 'missing-sdk' };
       const fallback = compileEngine({ target, logger });
-      return { ok: fallback.ok === true, exe: fallback.exe, ocr: 'missing-sdk', error: fallback.error };
+      return { ok: fallback.ok === true, mode: 'exe', exe: fallback.exe, script: '', ocr: 'missing-sdk', error: fallback.error };
     }
-    return { ok: false, exe: '', ocr: 'error', error: built.error };
+    return { ok: false, mode: 'exe', exe: '', script: '', ocr: 'error', error: built.error };
   }
 
-  if (plainFresh === true) return { ok: true, exe: plain, ocr: 'off' };
+  if (plainFresh === true) return { ok: true, mode: 'exe', exe: plain, script: '', ocr: 'off' };
   const built = compileEngine({ target, logger });
-  return { ok: built.ok === true, exe: built.exe, ocr: 'off', error: built.error };
+  return { ok: built.ok === true, mode: 'exe', exe: built.exe, script: '', ocr: 'off', error: built.error };
+}
+
+/**
+ * 脚本那条腿：准备好 `.ps1`（源码或路径变了就重写）。
+ *
+ * @param {object} options - 参数。
+ * @param {'capture'|'audio'|'watch'} options.target - 引擎。
+ * @param {boolean} options.wantOcr - capture 专用。
+ * @param {object} [options.logger] - 日志器。
+ * @returns {{ok: boolean, path: string, error?: string}} 结果。
+ */
+function ensureScript({ target, wantOcr = false, logger }) {
+  const dir = nativeDir();
+  const sourcePath = join(SOURCE_DIR, SOURCES[target]);
+  const outPath = scriptFile(dir, target, wantOcr === true);
+  const state = scriptState(outPath, sourcePath);
+  if (state.present === true && state.fresh === true) return { ok: true, path: outPath };
+
+  const refs = REFS[target].slice();
+  const defines = [];
+  if (target === 'capture' && wantOcr === true) {
+    const winmds = winmdRefs();
+    const { runtime, facade } = winrtAssemblies();
+    if (winmds.length === 0 || runtime === '' || facade === '') {
+      return { ok: false, path: outPath, error: 'missing-sdk' };
+    }
+    refs.push(facade, runtime, ...winmds);
+    defines.push('WITH_OCR');
+  }
+  const wrote = writeScript({ outPath, sourcePath, className: CLASSES[target], refs, defines });
+  if (wrote.ok !== true) return { ok: false, path: outPath, error: wrote.error };
+  logger?.info?.(`chat-widget: 已生成脚本 ${outPath.split(/[\\/]/).pop()}（${Math.round((wrote.bytes ?? 0) / 1024)} KB）`);
+  return { ok: true, path: outPath };
+}
+
+/**
+ * 跑引擎进程：脚本模式走 `powershell.exe -File`，EXE 模式直接起二进制。
+ *
+ * 调用方只关心"给我个子进程、它的 stdout 就是我们约定的 JSON 行"，所以两条腿在这里抹平。
+ *
+ * @param {object} built - `ensureEngine` 的返回值。
+ * @param {string[]} args - 引擎自己的参数。
+ * @param {object} [options] - spawn 选项（默认已经带上 `windowsHide`）。
+ * @returns {import('node:child_process').ChildProcess} 子进程。
+ */
+export function spawnEngine(built, args, options = {}) {
+  const opts = { windowsHide: true, ...options };
+  if (built.mode === 'script') {
+    // 音轨引擎必须 MTA：EXE 靠 [MTAThread]，脚本只能让 powershell.exe 自己 -MTA
+    const mta = built.target === 'audio' ? [MTA_ARG] : [];
+    return spawn('powershell.exe', [...POWERSHELL_ARGS, ...mta, '-File', built.script, ...args], opts);
+  }
+  return spawn(built.exe, args, opts);
+}
+
+/**
+ * 同步版 `spawnEngine`（短命的一次性调用：`-Probe`、`-Compose`）。
+ *
+ * @param {object} built - `ensureEngine` 的返回值。
+ * @param {string[]} args - 引擎参数。
+ * @param {object} [options] - spawnSync 选项。
+ * @returns {import('node:child_process').SpawnSyncReturns<string>} 结果。
+ */
+export function runEngineSync(built, args, options = {}) {
+  const opts = { windowsHide: true, encoding: 'utf8', ...options };
+  if (built.mode === 'script') {
+    const mta = built.target === 'audio' ? [MTA_ARG] : [];
+    return spawnSync('powershell.exe', [...POWERSHELL_ARGS, ...mta, '-File', built.script, ...args], opts);
+  }
+  return spawnSync(built.exe, args, opts);
 }
 
 /**
@@ -703,22 +962,29 @@ function isFresh(target, exe) {
 /**
  * 原生引擎的整体状态（给 `/screen/status` 与界面用）。
  *
- * @returns {{csc: boolean, sdk: boolean, sdkDownload: string, dir: string}} 状态。
+ * @returns {{csc: boolean, sdk: boolean, sdkDownload: string, dir: string, mode: string|null}} 状态。
  */
 export function nativeStatus() {
   const refs = winmdRefs();
   const sac = sacState();
+  const mode = readMode();
+  // 探出来"两条腿都不通" → 三处小字显示"信得过就临时关掉 SAC"
+  const blocked = (mode !== null && mode.mode === 'blocked')
+    || (sac.state === 'on' && prebuiltAttempt.done === true && prebuiltAttempt.ok !== true);
   return {
     csc: cscPath() !== '',
     // `sdk` 保留旧名字（界面已经在用）：含义是"能编 OCR 引擎的契约有没有"
     sdk: refs.length > 0,
     // winmd 从哪来：`sdk` = 本机装了 Windows SDK；`nuget` = 下载的契约包；`none` = 都没有
     winmd: refs.length === 0 ? 'none' : (findSdkWinmd() !== '' ? 'sdk' : 'nuget'),
-    // OCR 引擎已经编好了（界面据此决定点滑块时"直接开"还是"先编译"）
+    // OCR 引擎已经就绪（界面据此决定点滑块时"直接开"还是"先编译"）
     engine: ocrEngineReady(),
     sdkDownload: SDK_DOWNLOAD_URL,
     dir: nativeDir(),
-    // 智能应用控制：开着的时候界面要把"拉不到预编译产物"的红字提示显示出来
+    // 这台机器固定用哪条腿：`script` / `exe` / `blocked` / null（还没探过）
+    mode: mode === null ? null : mode.mode,
+    modeDetail: mode === null ? '' : String(mode.detail ?? ''),
+    // 智能应用控制：开着的时候界面要把提示显示出来
     sac: {
       state: sac.state,
       uri: SAC_SETTINGS_URI,
@@ -726,7 +992,7 @@ export function nativeStatus() {
       fetched: prebuiltAttempt.done === true ? prebuiltAttempt.ok === true : null,
       error: prebuiltAttempt.error,
       // true = OCR / ASR / 窗口监测 三处小字一起改成"关掉 SAC"的提示
-      blocked: sac.state === 'on' && prebuiltAttempt.done === true && prebuiltAttempt.ok !== true,
+      blocked,
     },
   };
 }

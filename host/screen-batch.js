@@ -22,7 +22,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { ensureEngine } from './native-build.js';
+import { ensureEngine, spawnEngine } from './native-build.js';
 
 /**
  * 队列上限。
@@ -152,7 +152,7 @@ export function composeFrames(logger, paths, outPath) {
       resolve({ ok: false, error: String(engine.error ?? '拼图引擎不可用') });
       return;
     }
-    const child = spawn(engine.exe, ['-Compose', requestPath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawnEngine(engine, ['-Compose', requestPath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     const timer = setTimeout(() => {

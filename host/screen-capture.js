@@ -23,7 +23,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { ensureEngine } from './native-build.js';
+import { ensureEngine, runEngineSync, spawnEngine } from './native-build.js';
 
 /** 去重用的缩图尺寸（实测 125 ms/帧 ≈ 单核 6%）。 */
 const MAP_WIDTH = 128;
@@ -94,7 +94,7 @@ export function ocrLanguages(logger, options = {}) {
       cachedLangs = { langs: [], at: Date.now() };
       return { ...cachedLangs, source: 'scan' };
     }
-    const out = spawnSync(built.exe, ['-Probe', '-OcrLangs', 'zh-Hans-CN', '-OcrEnabled', '1'], {
+    const out = runEngineSync(built, ['-Probe', '-OcrLangs', 'zh-Hans-CN', '-OcrEnabled', '1'], {
       encoding: 'utf8', timeout: 20000, windowsHide: true,
     });
     const first = String(out.stdout === null || out.stdout === undefined ? '' : out.stdout)
@@ -183,7 +183,7 @@ export function startScreenCapture(logger, options) {
    * （"截图 + 编码 + 存盘"是它的启发式雷区），引擎一启动就 exit 1，陪看整条链断掉。
    * 编成 exe 后没有脚本文本，扫描面消失。详见 `host/native-build.js` 文件头。
    */
-  let enginePath = '';
+  let engine = null;
 
   const stats = {
     frames: 0, bytes: 0, lastPct: null, lastAt: null, restarts: 0, errors: 0, lastError: '',
@@ -201,22 +201,22 @@ export function startScreenCapture(logger, options) {
   function start() {
     if (supported !== true || stopped === true) return;
 
-    // 第一次启动才编译（之后直接用产物）
-    if (enginePath === '') {
+    // 第一次启动才准备（编译/生成脚本，之后直接用）
+    if (engine === null) {
       const built = ensureEngine({ target: 'capture', wantOcr: ocrEnabled, logger });
       stats.engine = built.ocr;
       if (built.ok !== true) {
         stats.errors += 1;
         stats.lastError = String(built.error ?? 'build-failed');
-        logger.warn?.(`chat-widget: 截图引擎编译失败（${stats.lastError}），${RESTART_DELAY_MS} ms 后重试`);
+        logger.warn?.(`chat-widget: 截图引擎不可用（${stats.lastError}），${RESTART_DELAY_MS} ms 后重试`);
         restartTimer = setTimeout(start, RESTART_DELAY_MS);
         return;
       }
-      enginePath = built.exe;
+      engine = built;
       if (built.ocr === 'missing-sdk') {
         logger.warn?.('chat-widget: 缺 WinRT 契约包（Windows SDK / NuGet），截图引擎编成了**无 OCR** 版（字幕不可用）');
       }
-      logger.info?.(`chat-widget: 截图引擎已就绪（${enginePath}，OCR=${String(built.ocr)}）`);
+      logger.info?.(`chat-widget: 截图引擎已就绪（${built.mode === 'script' ? built.script : built.exe}，OCR=${String(built.ocr)}）`);
     }
 
     const args = [
@@ -230,7 +230,7 @@ export function startScreenCapture(logger, options) {
       // 桌宠位置（屏幕占比）：引擎每次截图后把这块涂掉，只影响我们这份拷贝
       '-MaskRequest', typeof options.maskRequest === 'string' ? options.maskRequest : '',
     ];
-    child = spawn(enginePath, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawnEngine(engine, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
 
     let buffer = '';
     child.stdout.setEncoding('utf8');
@@ -262,7 +262,7 @@ export function startScreenCapture(logger, options) {
           : 'Defender/AMSI';
         logger.warn?.(`chat-widget: 截图引擎被安全软件拦截（${stats.blockedMessage}，属误报）`);
         logger.warn?.('chat-widget: 解决办法二选一 —— 在 Windows 安全中心给这个文件加排除，或只开聊天不要陪看。');
-        logger.warn?.(`chat-widget: 文件：${enginePath}`);
+        logger.warn?.(`chat-widget: 文件：${engine === null ? "?" : (engine.mode === "script" ? engine.script : engine.exe)}`);
       }
     });
 

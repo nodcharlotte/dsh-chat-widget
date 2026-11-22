@@ -66,7 +66,7 @@ import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { ensureEngine } from './native-build.js';
+import { ensureEngine, spawnEngine } from './native-build.js';
 
 /** 请求文件：宿主改"采不采"的**唯一**方式（引擎看 mtime 变了才重读）。 */
 export const AUDIO_REQUEST_FILE = 'dshcw-audio.json';
@@ -108,13 +108,22 @@ const MODES = ['off', 'on', 'mute'];
  * @param {object} [logger] - 日志器。
  * @returns {string} exe 路径；编译失败返回空串。
  */
+/**
+ * 取音轨引擎（第一次用时准备：脚本或编译产物，之后复用）。
+ *
+ * 两条腿见 `host/native-script.js`：SAC 打的是 EXE、Defender 打的是脚本，
+ * 这里不关心用哪条，只把 `ensureEngine` 的结果原样带走。
+ *
+ * @param {object} [logger] - 日志器。
+ * @returns {object|null} `ensureEngine` 的结果；不可用返回 null。
+ */
 export function ensureAudioEngine(logger) {
   const built = ensureEngine({ target: 'audio', logger });
   if (built.ok !== true) {
-    logger?.warn?.(`chat-widget: 音轨引擎编译失败：${String(built.error ?? '')}`);
-    return '';
+    logger?.warn?.(`chat-widget: 音轨引擎不可用：${String(built.error ?? '')}`);
+    return null;
   }
-  return built.exe;
+  return built;
 }
 
 export function audioRequestPath() {
@@ -175,7 +184,7 @@ export function startAudioCapture(logger, options = {}) {
   const onError = typeof opts.onError === 'function' ? opts.onError : () => {};
   const supported = process.platform === 'win32';
   /** 编译好的 exe 路径（第一次启动时才编）。 */
-  let enginePath = '';
+  let engine = null;
   let mode = MODES.includes(opts.mode) ? opts.mode : 'on';
   let excludePid = normalizeExcludePid(opts.excludePid);
 
@@ -294,10 +303,10 @@ export function startAudioCapture(logger, options = {}) {
   /** 起（或重起）引擎进程。 */
   function start() {
     if (supported !== true || stopped === true) return;
-    if (enginePath === '') {
-      enginePath = ensureAudioEngine(logger);
-      if (enginePath === '') {
-        stats.lastError = '音轨引擎编译失败';
+    if (engine === null) {
+      engine = ensureAudioEngine(logger);
+      if (engine === null) {
+        stats.lastError = '音轨引擎不可用';
         restartTimer = setTimeout(start, RESTART_DELAY_MS);
         return;
       }
@@ -310,7 +319,7 @@ export function startAudioCapture(logger, options = {}) {
       '-ReadTimeoutMs', '1000',
       '-IdleSleepMs', '200',
     ];
-    child = spawn(enginePath, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawnEngine(engine, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
 
     let buffer = '';
     child.stdout.setEncoding('utf8');

@@ -19,7 +19,7 @@
 
 import { spawn } from 'node:child_process';
 
-import { ensureEngine } from './native-build.js';
+import { ensureEngine, spawnEngine } from './native-build.js';
 
 /** 轮询间隔（毫秒）：200 ms 意味着切标签页后最迟 0.2 s 就报出来。 */
 export const DEFAULT_INTERVAL_MS = 200;
@@ -55,14 +55,17 @@ export function startWindowWatch(logger, options = {}) {
   const intervalMs = Number.isFinite(options.intervalMs) && options.intervalMs >= 50
     ? Math.round(options.intervalMs)
     : DEFAULT_INTERVAL_MS;
-  // 助手是编译出来的 EXE（native/WindowWatch.cs），不再有 .ps1。
-  // 懒编译：第一次真正启动时才编（约 0.1 秒），编完缓存。
-  let helperPath = typeof options.helperPath === 'string' && options.helperPath !== '' ? options.helperPath : '';
-  const helperCompiled = () => {
-    if (helperPath !== '') return helperPath;
+  // 引擎用哪条腿（脚本 / 编译的 EXE）由 `ensureEngine` 在本机第一次用时探出来，见 native-script.js。
+  // 自检可以塞 `options.helperPath` 直接指定一个可执行文件。
+  const initialHelper = typeof options.helperPath === 'string' && options.helperPath !== ''
+    ? { ok: true, mode: 'exe', exe: options.helperPath, script: '', target: 'watch', ocr: 'off' }
+    : null;
+  let helper = initialHelper;
+  const helperReady = () => {
+    if (helper !== null) return helper;
     const built = ensureEngine({ target: 'watch', logger });
-    helperPath = built.ok === true ? built.exe : '';
-    return helperPath;
+    helper = built.ok === true ? built : null;
+    return helper;
   };
   const supported = process.platform === 'win32';
   // 开关：给了 enabled() 就按它开停（感知标签那个滑块）；没给就一直开（自检脚本走这条）
@@ -135,16 +138,16 @@ export function startWindowWatch(logger, options = {}) {
   function start() {
     if (supported === false || stopped === true || enabled === false) return;
     history.length = 0;
-    const exe = helperCompiled();
-    if (exe === '') {
-      logger.warn?.('chat-widget: 窗口监测引擎编译失败');
+    const built = helperReady();
+    if (built === null) {
+      logger.warn?.('chat-widget: 窗口监测引擎不可用');
       return;
     }
     const args = [
       '-IntervalMs', String(intervalMs),
       '-ParentPid', String(process.pid),
     ];
-    child = spawn(exe, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawnEngine(built, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
 
     let buffer = '';
     child.stdout.setEncoding('utf8');
