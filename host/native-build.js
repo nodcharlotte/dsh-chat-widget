@@ -159,10 +159,11 @@ export async function fetchWinmds(logger) {
  * @returns {boolean} 可直接用。
  */
 export function ocrEngineReady() {
-  // 脚本模式：OCR 脚本在（且比源码新）就算就绪
+  // 脚本模式：脚本在、且**这次进程里真跑过一次探针**才算就绪。
+  // 只查文件在不在是不够的 —— 文件可能已经被 Defender 收走，界面会误以为能直接开。
   if (readMode()?.mode === 'script') {
     const st = scriptState(scriptFile(nativeDir(), 'capture', true), join(SOURCE_DIR, 'CaptureEngine.cs'));
-    return st.present === true && st.fresh === true;
+    return st.present === true && st.fresh === true && verifiedThisProcess.has('capture:1');
   }
   // 编好的 exe 运行期**不需要** winmd（winmd 只在编译时用），所以这里不查 winmdRefs()。
   // 查了会导致"删了契约包 → 明明有 exe 却判没就绪、点滑块又去重新编译"。
@@ -218,6 +219,14 @@ const CLASSES = {
  * （`blocked` 时界面显示"信得过就临时关掉 SAC"）。探完写盘，之后不再重复。
  */
 const MODE_FILE = 'engine-mode.json';
+
+/**
+ * 这次进程里已经验过能跑的脚本（`${target}:${wantOcr}`）。
+ *
+ * 探针要真起一次 PowerShell（约 0.4 秒），所以同一个引擎在一次进程里只验第一回；
+ * 进程重启后会重新验 —— 保证"用户点开的那一下"拿到的是当前真实结论。
+ */
+const verifiedThisProcess = new Set();
 
 /**
  * 读已固定的运行方式。
@@ -280,6 +289,7 @@ function probeScript(logger) {
   const stdout = String(result.stdout ?? '');
   if (result.status === 0 && stdout.includes('"ready"')) {
     logger?.info?.('chat-widget: 脚本方式可用（SAC 不拦脚本）');
+    verifiedThisProcess.add('capture:0');
     return { ok: true, detail: '' };
   }
   const tail = `${String(result.stderr ?? '').trim()}\n${stdout.trim()}`
@@ -794,23 +804,111 @@ export function ensureEngine({ target, wantOcr = false, logger }) {
   if (chosen.mode === 'script') {
     const ensured = ensureScript({ target, wantOcr, logger });
     if (ensured.ok === true) {
-      return { ok: true, mode: 'script', target, exe: '', script: ensured.path, ocr: wantOcr === true ? 'ok' : 'off' };
-    }
-    // 只是"这台机器编不出 OCR"（没 winmd），跟"脚本这条路不通"是两件事：
-    // 退回**不带 OCR 的脚本**，别把整台机器钉到 EXE 上
-    if (ensured.error === 'missing-sdk' && wantOcr === true) {
-      const plain = ensureScript({ target, wantOcr: false, logger });
-      if (plain.ok === true) {
-        return { ok: true, mode: 'script', target, exe: '', script: plain.path, ocr: 'missing-sdk' };
+      // **每次调用都当场验一遍**（脚本可能刚被 Defender 收走）。验不过就当场换 EXE，
+      // 绝不能"先用着、下次再说"—— 用户点开滑块的那一刻就得有结论。
+      const check = verifyEngine({ mode: 'script', target, wantOcr, file: ensured.path, logger });
+      if (check.ok === true) {
+        return { ok: true, mode: 'script', target, exe: '', script: ensured.path, ocr: wantOcr === true ? 'ok' : 'off' };
       }
+      // 只是"这机器编不出 OCR"（没 winmd）：退回不带 OCR 的脚本，仍然是脚本模式
+      if (check.error === 'missing-sdk' && wantOcr === true) {
+        const plain = ensureScript({ target, wantOcr: false, logger });
+        if (plain.ok === true && verifyEngine({ mode: 'script', target, wantOcr: false, file: plain.path, logger }).ok === true) {
+          return { ok: true, mode: 'script', target, exe: '', script: plain.path, ocr: 'missing-sdk' };
+        }
+      }
+      logger?.warn?.(`chat-widget: 脚本跑不起来（${String(check.error ?? '')}），当场改用编译的 EXE`);
+      saveMode('exe', `脚本失效：${String(check.error ?? '')}`, logger);
+    } else if (ensured.error !== 'missing-sdk') {
+      logger?.warn?.(`chat-widget: 脚本写不出来（${String(ensured.error ?? '')}），当场改用编译的 EXE`);
+      saveMode('exe', `脚本失效：${String(ensured.error ?? '')}`, logger);
     }
-    // 脚本没了/写不出来：这台机器上脚本这条路不通，改回 EXE 并改掉固定模式
-    logger?.warn?.(`chat-widget: 脚本方式不可用（${String(ensured.error ?? '')}），改用编译的 EXE`);
-    saveMode('exe', `脚本失效：${String(ensured.error ?? '')}`, logger);
   }
 
   const built = ensureExe({ target, wantOcr, logger });
+  if (built.ok !== true) return { ...built, target };
+
+  // 编出来 ≠ 跑得起来。SAC 拦未签名二进制时编译是成功的、一启动就挂，
+  // 所以这里也要当场验一次；验不过就锁定 `blocked`，界面立刻显示"关掉 SAC"那句。
+  const checked = verifyEngine({ mode: 'exe', target, wantOcr, file: built.exe, logger });
+  if (checked.ok !== true) {
+    // 只是这台机器编不出 OCR（`ensureExe` 已退成无 OCR 版）：照常放行
+    if (checked.error === 'missing-sdk' && wantOcr === true) return { ...built, target };
+    saveMode('blocked', `EXE 起不来：${String(checked.error ?? '')}`, logger);
+    return {
+      ok: false, mode: 'blocked', target, exe: '', script: '', ocr: wantOcr === true ? 'error' : 'off', error: 'sac-blocked',
+    };
+  }
   return { ...built, target };
+}
+
+/**
+ * 当场验一次"这个引擎现在真能跑"。
+ *
+ * 用户的要求是**点开滑块那一下就把结论拿出来**，不能"先用着、下次再说"，
+ * 所以编译成功不算数，要真起一次进程：
+ *   - 截图：`-Probe`，报一行就退（约 0.5 秒）；
+ *   - 窗口监测：跑 2 秒，必须吐出一行 JSON；
+ *   - 音轨：跑 2 秒，只要没被立刻掐死就算能起（安静时它本来就不输出）。
+ *
+ * 同一个引擎在一次进程里只验第一回（每次验要真起 PowerShell，约 0.4 秒）。
+ *
+ * @param {object} options - 参数。
+ * @param {'script'|'exe'} options.mode - 哪条腿。
+ * @param {'capture'|'audio'|'watch'} options.target - 引擎。
+ * @param {boolean} [options.wantOcr] - capture 专用。
+ * @param {string} options.file - 脚本路径或 EXE 路径。
+ * @param {object} [options.logger] - 日志器。
+ * @returns {{ok: boolean, error?: string}} 结果。
+ */
+function verifyEngine({ mode, target, wantOcr = false, file, logger }) {
+  const key = `${mode}:${target}:${wantOcr === true ? 1 : 0}`;
+  if (verifiedThisProcess.has(key) === true) return { ok: true };
+  const built = mode === 'script'
+    ? { mode: 'script', target, script: file, exe: '' }
+    : { mode: 'exe', target, exe: file, script: '' };
+  const tailOf = (result) => {
+    const tail = `${String(result.stderr ?? '').trim()}\n${String(result.stdout ?? '').trim()}`
+      .split(/\r?\n/).map((one) => one.trim()).filter((one) => one !== '').slice(-2).join(' / ');
+    return tail === '' ? `退出码 ${String(result.status)}` : tail;
+  };
+
+  if (target === 'capture') {
+    const args = wantOcr === true
+      ? ['-Probe', '-OcrLangs', 'zh-Hans-CN', '-OcrEnabled', '1']
+      : ['-Probe', '-OcrEnabled', '0'];
+    const result = runEngineSync(built, args, { timeout: 40000 });
+    if (mode === 'script' && existsSync(file) !== true) return { ok: false, error: '脚本文件被删了（Defender？）' };
+    const stdout = String(result.stdout ?? '');
+    if (result.status === 0 && stdout.includes('"ready"')) {
+      // 要 OCR 却没编出 OCR：调用方据此退成"不带 OCR"
+      if (wantOcr === true && /"ocr"\s*:\s*false/.test(stdout) === true) return { ok: false, error: 'missing-sdk' };
+      verifiedThisProcess.add(key);
+      return { ok: true };
+    }
+    logger?.warn?.(`chat-widget: ${mode} 探针失败：${tailOf(result)}`);
+    return { ok: false, error: tailOf(result) };
+  }
+
+  if (target === 'watch') {
+    const result = runEngineSync(built, ['-IntervalMs', '200', '-GuardEvery', '0'], { timeout: 2500 });
+    if (String(result.stdout ?? '').includes('"title"')) {
+      verifiedThisProcess.add(key);
+      return { ok: true };
+    }
+    logger?.warn?.(`chat-widget: ${mode} 窗口监测起不来：${tailOf(result)}`);
+    return { ok: false, error: tailOf(result) };
+  }
+
+  // audio：安静时本来就没有输出，只能看它有没有被立刻掐死
+  const result = runEngineSync(built, ['-FrameMs', '100', '-IdleSleepMs', '200'], { timeout: 2500 });
+  const alive = result.signal === 'SIGTERM' || result.status === 0;
+  if (alive === true) {
+    verifiedThisProcess.add(key);
+    return { ok: true };
+  }
+  logger?.warn?.(`chat-widget: ${mode} 音轨引擎起不来：${tailOf(result)}`);
+  return { ok: false, error: tailOf(result) };
 }
 
 /**
