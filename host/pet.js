@@ -673,6 +673,8 @@ export function createPet({ logger, settingsFn, dataDir, pageUrl }) {
         ...childEnv,
         DSHCW_PET_URL: url,
         DSHCW_PET_STATE: stateFile,
+        // 截图的打码请求文件：桌宠在**显示之前**自己写一份，避免宿主 3 秒轮询期间被陪看拍到。
+        DSHCW_PET_MASK: maskRequestPath(),
         // 把自己的 pid 传下去：DSH 被强杀时，桌宠靠它判断父进程还在不在，然后自己退出。
         // 否则会留下一个没人管的孤儿窗口（界面上没有开关能关它，只能去任务管理器杀）。
         DSHCW_PET_PARENT_PID: String(process.pid),
@@ -735,11 +737,11 @@ export function createPet({ logger, settingsFn, dataDir, pageUrl }) {
     /**
      * 按设置对齐：`pet.enabled` 开着就起，关了就停。
      *
-     * @returns {void} 无（异步执行）。
+     * @returns {Promise<void>} 对齐完成（内部异常已吞掉）。
      */
     sync() {
-      void (async () => {
-        // 这里是 `void` 调用的异步火苗：**必须自己接住异常**，否则未捕获拒绝会带崩宿主
+      return (async () => {
+        // 这里的异常**必须自己接住**，否则未捕获拒绝会带崩宿主
         try {
           const settings = await readSettingsOf();
           if (settings === null) return;

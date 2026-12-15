@@ -939,13 +939,22 @@ export async function synthesize(logger, text, options) {
   // 远程提供者（edge）直接委派：它自己出 mp3，不走本地 WAV 那条路
   if (TTS_MODELS[earlyKind].engine === 'edge') {
     const { synthesizeEdge } = await import('./tts-edge.js');
-    const remote = await synthesizeEdge({
+    const request = {
       text,
       voice: typeof opts.voice === 'string' ? opts.voice : '',
       speed: opts.speed,
       volume: opts.volume,
       pitch: opts.pitch,
-    });
+    };
+    let remote = await synthesizeEdge(request);
+    // Edge 是微软的在线服务：偶尔会 403 / 断线 / 超时。重试一次（重新建连、新令牌）。
+    if (remote.ok !== true) {
+      const snippet = String(text).replace(/\s+/g, ' ').slice(0, 28);
+      log.warn(`edge-tts 合成失败，重试一次：${String(remote.error ?? '未知错误')}（${snippet}）`);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      remote = await synthesizeEdge(request);
+      if (remote.ok !== true) log.warn(`edge-tts 重试仍失败：${String(remote.error ?? '未知错误')}`);
+    }
     if (remote.ok !== true) {
       return { ok: false, wav: EMPTY_WAV, ms: Date.now() - started, error: remote.error };
     }

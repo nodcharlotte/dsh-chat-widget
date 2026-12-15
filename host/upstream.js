@@ -205,22 +205,28 @@ export async function callUpstreamChat(role, apiKey, messages, signal) {
 }
 
 /**
- * DeepSeek 官方接口的"关掉思考"字段。
+ * 非流式小预算调用（抽取 / 陪看）要的"这一轮别思考"字段。
  *
- * 官方接口**默认开思考**（effort=high），先在 `reasoning_content` 里长篇推理，再写 `content`。
- * 而我们这两条非流式路径的预算很小（视觉 200 token、抽取沿用默认），推理就把预算吃光：
- * 返回 `content: ""` + `finish_reason: "length"` —— 表现是"模型没给出合法 JSON"、
- * 陪看永远没有台词。OpenAI 方言里用 `{"thinking":{"type":"disabled"}}` 关掉它
- * （见 https://api-docs.deepseek.com/guides/thinking_mode ），其它 OpenAI 兼容端点
- * 不认这个字段，就不发，免得被 400。
+ * - **DeepSeek 官方**：默认开思考（effort=high），先在 `reasoning_content` 里长篇推理，再写 `content`。
+ *   而我们这两条非流式路径的预算很小（视觉 200 token、抽取沿用默认），推理就把预算吃光：
+ *   返回 `content: ""` + `finish_reason: "length"` —— 表现是"模型没给出合法 JSON"、
+ *   陪看永远没有台词。OpenAI 方言里用 `{"thinking":{"type":"disabled"}}` 关掉它
+ *   （见 https://api-docs.deepseek.com/guides/thinking_mode ），其它 OpenAI 兼容端点
+ *   不认这个字段，就不发，免得被 400。
+ *
+ * - **本地 Strata**：qwen4 家族默认也在思考。实测同一帧「图+文」请求：不关思考时
+ *   120 token 里 99 个是 reasoning，`content` 被截在半句 JSON 上（或直接空串）；
+ *   发 `reasoning_effort: "off"` 后 reasoning_tokens=0、1.3 s 拿到完整 JSON。
+ *   （Strata 的 serve 把 `off` 映射成 `enable_thinking=false`。）
  *
  * @param {{provider: string}} role - 模型配置。
  * @returns {object} 要并进请求体的字段（可能为空对象）。
  */
 function thinkingOff(role) {
-  return role !== null && typeof role === 'object' && role.provider === 'deepseek'
-    ? { thinking: { type: 'disabled' } }
-    : {};
+  const provider = role !== null && typeof role === 'object' ? role.provider : '';
+  if (provider === 'deepseek') return { thinking: { type: 'disabled' } };
+  if (provider === 'strata') return { reasoning_effort: 'off' };
+  return {};
 }
 
 /**
@@ -303,8 +309,8 @@ export async function callUpstreamVision(role, apiKey, systemPrompt, userText, i
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : VISION_TIMEOUT_MS;
   const numPredict = Number.isFinite(options.numPredict) ? options.numPredict : 200;
 
-  /** 发一次（可带可不带 think 字段）。 */
-  const send = async (withThink) => {
+  /** 发一次（可带可不带 think 字段 / response_format 字段）。 */
+  const send = async (withThink, withJson = true) => {
     const message = isOllama
       ? { role: 'user', content: userText, images }
       : {
@@ -328,6 +334,10 @@ export async function callUpstreamVision(role, apiKey, systemPrompt, userText, i
         messages: [{ role: 'system', content: systemPrompt }, message],
         stream: false,
         max_tokens: numPredict,
+        // OpenAI 方言没有 ollama 的 `format`（JSON Schema）可用，只能要求"必须是 JSON 对象"。
+        // 少了这一条，模型会照着自己的习惯写成 markdown 小标题（`**saw**: …`），
+        // 陪看就判成"没给出合法 JSON"、这一批一句话都不说（实测 27 次里 13 次是这样）。
+        ...(withJson ? { response_format: { type: 'json_object' } } : {}),
         ...thinkingOff(role),
       };
 
@@ -368,7 +378,17 @@ export async function callUpstreamVision(role, apiKey, systemPrompt, userText, i
     }
   };
 
-  if (isOllama !== true) return send(false);
+  if (isOllama !== true) {
+    try {
+      return await send(false, true);
+    } catch (error) {
+      // 端点不认 `response_format`（少数 OpenAI 兼容实现会 400）：去掉它再来一次，
+      // 宁可让它自由发挥，也不要整条陪看挂掉。
+      const status = error !== null && typeof error === 'object' ? error.status : undefined;
+      if (status === 400) return send(false, false);
+      throw error;
+    }
+  }
   try {
     return await send(true);
   } catch (error) {

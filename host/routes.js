@@ -46,6 +46,7 @@ import {
   writeSettings,
 } from './settings.js';
 import { fetchProviderModels } from './upstream.js';
+import { strataInstanceFor } from './strata.js';
 import { retrieveMemories } from './memory.js';
 import { ocrLanguages } from './screen-capture.js';
 import { ensureEngine, fetchWinmds, nativeStatus, prefetchPrebuilt, SAC_SETTINGS_URI } from './native-build.js';
@@ -1036,6 +1037,7 @@ async function postPetTts({ req, res, logger, tts }) {
       volume: Number.isFinite(Number(pick('volume', petSettings.ttsVolume))) ? Number(pick('volume', petSettings.ttsVolume)) : petSettings.ttsVolume,
     });
     if (result.ok !== true) {
+      logger.warn?.(`chat-widget: TTS 合成失败: ${String(result.error ?? 'tts-failed')}`);
       sendJson(res, 200, { ok: false, error: result.error ?? 'tts-failed' });
       return;
     }
@@ -1129,6 +1131,34 @@ async function postStoreReveal({ res, logger }) {
 }
 
 /**
+ * 拉取失败时给人看的一句话。
+ *
+ * 两件事：
+ *  1. `String(error)` 对 Error 自带一个 `Error: ` 前缀，界面上还会再包一层，
+ *     不剥掉就成了「拉取失败：Error: Error: 连接…失败」。
+ *  2. provider 是 `strata` 且地址是本机时，补一句**为什么**连不上 ——
+ *     十有八九是 Strata 里还没加载模型（模型没加载时 18500 端口根本不存在）。
+ *
+ * @param {unknown} error - 抛出来的错误。
+ * @param {string} provider - 该角色的 provider。
+ * @param {string} baseUrl - 该角色的接口地址。
+ * @returns {string} 可直接显示的一句话。
+ */
+function fetchFailureText(error, provider, baseUrl) {
+  const text = String(error).replace(/^Error:\s*/, '');
+  if (provider !== 'strata') return text;
+  let loopback = false;
+  try {
+    const host = new URL(String(baseUrl)).hostname;
+    loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return text;
+  }
+  if (loopback === false || strataInstanceFor(baseUrl) !== null) return text;
+  return `${text}（本机没发现正在运行的 Strata：先在 Strata 里加载一个模型，它的默认端口是 18500）`;
+}
+
+/**
  * POST /models —— 用请求体里的连接信息拉模型列表。
  *
  * 请求体没带密钥时回退到已保存的密钥：重开设置弹窗后前端拿不到已存密钥，
@@ -1156,14 +1186,27 @@ async function listModelsWithBody({ req, res, logger }) {
   let effectiveKey = normalizeSecret(input.apiKey);
   if (effectiveKey === '') {
     const { settings } = await readSettings(logger);
-    effectiveKey = resolveApiKey(settings.models.text).value;
+    const saved = settings.models.text;
+    // 回退到「已存的密钥」只有在**目标没变**时才成立：草稿里刚把服务类型改成 Strata
+    // （或换了地址）时，已存的那把是 Ollama 的（空的），拿它去请求只会换来 401。
+    // 所以先按**请求体自己的** provider / 地址 / 环境变量名解析一遍 —— `strata` 的
+    // 现场发现也走这条，才能拿到 Strata 每次启动新生成的那把 Key。
+    const targetChanged = saved.provider !== input.provider || saved.baseUrl !== input.baseUrl;
+    effectiveKey = targetChanged
+      ? resolveApiKey({
+        provider: input.provider,
+        baseUrl: input.baseUrl,
+        apiKey: '',
+        apiKeyEnv: input.apiKeyEnv,
+      }).value
+      : resolveApiKey(saved).value;
   }
 
   try {
     sendJson(res, 200, await fetchProviderModels({ ...input, apiKey: effectiveKey }));
   } catch (error) {
     logger.warn(`chat-widget: 拉取模型列表失败: ${String(error)}`);
-    sendJson(res, 502, { error: 'fetch-failed', message: String(error) });
+    sendJson(res, 502, { error: 'fetch-failed', message: fetchFailureText(error, input.provider, input.baseUrl) });
   }
 }
 
@@ -1187,7 +1230,7 @@ async function listModelsFromSettings({ res, url, logger }) {
       apiKey: resolveApiKey(role).value,
     }));
   } catch (error) {
-    sendJson(res, 502, { error: 'fetch-failed', message: String(error) });
+    sendJson(res, 502, { error: 'fetch-failed', message: fetchFailureText(error, role.provider, role.baseUrl) });
   }
 }
 

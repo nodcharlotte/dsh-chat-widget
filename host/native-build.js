@@ -152,6 +152,54 @@ export async function fetchWinmds(logger) {
 }
 
 /**
+ * 当前 OCR 脚本的"身份"（路径 + 自身/源码 mtime）。
+ * 文件被重写或源码变了，身份就变，之前的验证记录自动失效。
+ *
+ * @returns {{file: string, mtimeMs: number, sourceMtimeMs: number}|null} 身份；文件不在为 null。
+ */
+function ocrArtifact() {
+  const file = scriptFile(nativeDir(), 'capture', true);
+  const source = join(SOURCE_DIR, 'CaptureEngine.cs');
+  try {
+    return { file, mtimeMs: statSync(file).mtimeMs, sourceMtimeMs: statSync(source).mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 这份 OCR 脚本以前验过能跑吗。
+ *
+ * @returns {boolean} 验过且文件没变。
+ */
+function ocrVerified() {
+  try {
+    const saved = JSON.parse(readFileSync(join(nativeDir(), OCR_VERIFIED_MARKER), 'utf8'));
+    const now = ocrArtifact();
+    return now !== null && saved !== null && typeof saved === 'object'
+      && saved.file === now.file && saved.mtimeMs === now.mtimeMs && saved.sourceMtimeMs === now.sourceMtimeMs;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 记下"这份 OCR 脚本验过能跑"。
+ *
+ * @returns {void}
+ */
+function markOcrVerified() {
+  const now = ocrArtifact();
+  if (now === null) return;
+  try {
+    mkdirSync(nativeDir(), { recursive: true });
+    writeFileSync(join(nativeDir(), OCR_VERIFIED_MARKER), JSON.stringify(now), 'utf8');
+  } catch {
+    // 记不住就下次再验，不影响使用
+  }
+}
+
+/**
  * OCR 引擎是不是已经编好了（编好就不用再点一次等编译）。
  *
  * 只看"产物存在且比源码新"，**不编译** —— 界面在滑块点击时用它决定要不要转圈。
@@ -159,11 +207,13 @@ export async function fetchWinmds(logger) {
  * @returns {boolean} 可直接用。
  */
 export function ocrEngineReady() {
-  // 脚本模式：脚本在、且**这次进程里真跑过一次探针**才算就绪。
-  // 只查文件在不在是不够的 —— 文件可能已经被 Defender 收走，界面会误以为能直接开。
+  // 脚本模式：脚本在、且**这份脚本验过一次能跑**就算就绪。
+  // 以前要求"这次进程里再验一遍"，结果每次热重载/重启后点 OCR 都会再显示"正在编译"；
+  // 验证结果按文件 mtime 记盘（ocr-verified.json），同文件不改就不用重验。
   if (readMode()?.mode === 'script') {
-    const st = scriptState(scriptFile(nativeDir(), 'capture', true), join(SOURCE_DIR, 'CaptureEngine.cs'));
-    return st.present === true && st.fresh === true && verifiedThisProcess.has('capture:1');
+    const file = scriptFile(nativeDir(), 'capture', true);
+    const st = scriptState(file, join(SOURCE_DIR, 'CaptureEngine.cs'));
+    return st.present === true && st.fresh === true && ocrVerified() === true;
   }
   // 编好的 exe 运行期**不需要** winmd（winmd 只在编译时用），所以这里不查 winmdRefs()。
   // 查了会导致"删了契约包 → 明明有 exe 却判没就绪、点滑块又去重新编译"。
@@ -289,7 +339,7 @@ function probeScript(logger) {
   const stdout = String(result.stdout ?? '');
   if (result.status === 0 && stdout.includes('"ready"')) {
     logger?.info?.('chat-widget: 脚本方式可用（SAC 不拦脚本）');
-    verifiedThisProcess.add('capture:0');
+    verifiedThisProcess.add('script:capture:0');
     return { ok: true, detail: '' };
   }
   const tail = `${String(result.stderr ?? '').trim()}\n${stdout.trim()}`
@@ -368,6 +418,9 @@ export const RELEASE_MANIFEST = 'native-manifest.json';
 
 /** 记着"目录里这个 exe 是 Release 拉的、哈希是多少"（本机编译的不在册）。 */
 const PREBUILT_MARKER = 'prebuilt.json';
+
+/** 记着"这份 OCR 脚本已经验过能跑"（按 mtime 失效，热重载/重启后不用再编一遍）。 */
+const OCR_VERIFIED_MARKER = 'ocr-verified.json';
 
 /** Release 可能带的四个产物（清单里没列的就跳过）。 */
 const RELEASE_FILES = ['dshcw-capture.exe', 'dshcw-capture-ocr.exe', 'dshcw-audio.exe', 'dshcw-watch.exe'];
@@ -884,6 +937,7 @@ function verifyEngine({ mode, target, wantOcr = false, file, logger }) {
       // 要 OCR 却没编出 OCR：调用方据此退成"不带 OCR"
       if (wantOcr === true && /"ocr"\s*:\s*false/.test(stdout) === true) return { ok: false, error: 'missing-sdk' };
       verifiedThisProcess.add(key);
+      if (mode === 'script' && wantOcr === true) markOcrVerified();
       return { ok: true };
     }
     logger?.warn?.(`chat-widget: ${mode} 探针失败：${tailOf(result)}`);

@@ -45,14 +45,21 @@ export const inject = ['webServer'];
 /**
  * 这几个开关是"开了就会持续跑引擎 / 出声 / 占 GPU"的东西，用户要求**每次开 DSH 都是关的**。
  *
- * 落地方式是**两道保险**（缺一不可）：
- *   1. **关闭时**（`ctx.effect` 的 dispose）把它们写回 false —— 正常退出后磁盘上就是关的，
- *      下次启动第一次读设置就已经是关的，界面**不会先显示"开"再闪一下**（用户实测过这个 1 秒延迟）。
- *   2. **启动时**再兜一次（只对"上次被强杀 / 崩溃，没走到 dispose"的情况）。
- *      但这一次是**异步**的，所以 `GET /settings` 会先 `await` 它（见 `beforeRead`），
- *      保证界面拿到的第一份设置就是关的。
+ * 落地方式：**新进程第一次加载本插件时**把它们写回 false；但 DSH 改 host 代码时的热重载
+ * （同一进程里 dispose 再 apply）**不能**这么干 —— 否则用户刚开好的陪看 / 桌宠 / 字幕
+ * 会被"我改一次代码就关一次"。靠进程级标记区分"真启动"和"热重载"。
+ *
+ * 重置是**异步**的，所以 `GET /settings` 会先 `await` 它（见 `beforeRead`），
+ * 保证界面拿到的第一份设置就是关的。
  */
 const SELF_STARTING_KEYS = ['window', 'focus', 'companion'];
+
+/**
+ * 本进程里是否已经加载过本插件。
+ *
+ * Symbol.for 挂在 globalThis 上：热重载会清 ES 模块缓存，但不会清进程全局。
+ */
+const PROCESS_APPLIED = Symbol.for('dsh-chat-widget.process-applied');
 
 /**
  * 把"会自己动起来"的开关改成全关。
@@ -85,9 +92,13 @@ function selfStartingAllOff(settings) {
 
 export function apply(ctx) {
   const logger = ctx.logger ?? console;
+  // 同一进程里第二次 apply = HMR 热重载，不是"开 DSH"：保留用户的开关。
+  const reloaded = globalThis[PROCESS_APPLIED] === true;
+  globalThis[PROCESS_APPLIED] = true;
 
-  // 启动兜底：把上次没关干净的开关写回 false。这个 promise 会被 `GET /settings` 等（见下）。
-  const startupReset = (async () => {
+  // 启动兜底：**只在真启动（新进程）**把上次没关干净的开关写回 false。
+  // 这个 promise 会被 `GET /settings` 等（见下）；热重载时直接已解决，不动设置。
+  const startupReset = reloaded === true ? Promise.resolve() : (async () => {
     try {
       const current = await readSettings(logger);
       if (selfStartingAllOff(current.settings) === true) return;
@@ -189,15 +200,17 @@ export function apply(ctx) {
   // 每 3 秒对齐一次开关（和陪看同一个套路）；`sync()` 自己接住异常，不会带崩宿主
   let petTimer = null;
   void startupReset.finally(() => {
-    // 每次都顺手把「桌宠在屏幕上的位置」写给截图引擎：引擎每帧自己读，这里 3 秒刷一次够了。
-    // 没开桌宠时写空对象 → 引擎不打码。
+    // 桌宠运行时**由外壳自己在显示前写打码**（它知道实时窗口矩形，宿主 3 秒轮询会漏帧）；
+    // 这里只管把"已停掉"的打码清掉，并按时对齐开关。
     const tickPet = () => {
-      pet.sync();
-      try {
-        writeMaskRequest(pet.status());
-      } catch {
-        // 打码写失败不影响桌宠本身
-      }
+      pet.sync().then(() => {
+        try {
+          const status = pet.status();
+          if (status.enabled !== true) writeMaskRequest(status);
+        } catch {
+          // 打码写失败不影响桌宠本身
+        }
+      }).catch(() => {});
     };
     refreshSnap();
     tickPet();
@@ -211,17 +224,8 @@ export function apply(ctx) {
     companion.stop();
     focusWatcher.stop();
     windowWatch.stop();
-    // **关闭时就把这些开关写回 false**（用户要求：别等下次启动再关）。
-    // 正常退出后磁盘上就是关的 → 下次打开界面第一眼就是关的，不会"先显示开、1 秒后闪一下关"。
-    void (async () => {
-      try {
-        const current = await readSettings(logger);
-        if (selfStartingAllOff(current.settings) === true) return;
-        await writeSettings(withSelfStartingOff(current.settings));
-      } catch {
-        // 关的时候出错就算了，下次启动还有兜底
-      }
-    })();
+    // **不在这里写回 false**：热重载也走这个 dispose，写了就会把用户刚开的功能关掉。
+    // 真正的"开 DSH"在新进程的 startupReset 里统一关（见上）。
   });
 
   // 只注册一个前缀路由：webserver 只按 path 匹配，method 在处理器内部分派。

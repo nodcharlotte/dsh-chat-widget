@@ -85,9 +85,16 @@ window.__ModuleLoader__.load({
       store: { dir: 'X:/AI_History' },
     };
 
-    /** provider 预设：标签 + 默认接口地址。 */
+    /**
+     * provider 预设：标签 + 默认接口地址。
+     *
+     * `strata` = 本机 Strata 桌面端加载的那个模型（OpenAI 方言）。它的密钥每次启动都换，
+     * 所以**不用填**：宿主会从 Strata 正在跑的实例文件里读（见 `host/strata.js`）。
+     * 端口 18500 是 Strata 的默认模型端口（可在 Strata 里改，改了这里跟着改）。
+     */
     const PROVIDER_PRESETS = [
       { value: 'ollama', label: '本地 Ollama', baseUrl: 'http://127.0.0.1:11434' },
+      { value: 'strata', label: '本地 Strata', baseUrl: 'http://127.0.0.1:18500' },
       { value: 'openai-compatible', label: 'OpenAI 兼容（自定义）', baseUrl: '' },
       { value: 'deepseek', label: 'DeepSeek 官方', baseUrl: 'https://api.deepseek.com' },
       { value: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' },
@@ -825,7 +832,7 @@ window.__ModuleLoader__.load({
      * @param {object} props - 角色定义、当前值、改动回调、密钥触碰回调。
      */
     function ModelCard(props) {
-      const { role, value, onChange, onApiKeyTouch } = props;
+      const { role, value, onChange, onApiKeyTouch, strata } = props;
       /** 本角色可选的 provider（embed 多一个离线关键词模式）。 */
       const presets = presetsFor(role.key);
       /**
@@ -833,6 +840,13 @@ window.__ModuleLoader__.load({
        * 它们对关键词检索没有任何意义，留着只会诱导人乱填。
        */
       const keywordMode = value.provider === KEYWORD_EMBED_PROVIDER;
+      /**
+       * Strata：密钥由宿主从本机实例文件里自动读（它每次启动都换一把），
+       * 所以界面上要说明「不用填」，并在没发现 Strata 时直说没发现。
+       */
+      const isStrata = value.provider === 'strata';
+      const strataInfo = strata !== null && typeof strata === 'object' ? strata : null;
+      const strataRunning = strataInfo !== null && strataInfo.running === true;
       const [models, setModels] = React.useState([]);
       const [fetching, setFetching] = React.useState(false);
       const [fetchError, setFetchError] = React.useState('');
@@ -899,13 +913,25 @@ window.__ModuleLoader__.load({
         const shouldAdoptPreset =
           preset !== undefined &&
           (value.baseUrl === '' || (previousPreset !== undefined && value.baseUrl === previousPreset.baseUrl));
+        // 切到 Strata：如果它正在跑，就用**它现在的端口**（而不是预设里的默认端口）。
+        // 只在"地址本来就是预设默认值"时替换 —— 用户手填的地址（比如远程 Strata）不动。
+        const strataPort = strataInfo !== null && Number.isInteger(strataInfo.port) ? strataInfo.port : null;
+        const nextBaseUrl = shouldAdoptPreset && provider === 'strata' && strataPort !== null
+          ? `http://127.0.0.1:${strataPort}`
+          : shouldAdoptPreset ? preset.baseUrl : value.baseUrl;
         setModels([]);
         setFetchError('');
         setModelsOpen(false);
         onChange({
           ...value,
           provider,
-          baseUrl: shouldAdoptPreset ? preset.baseUrl : value.baseUrl,
+          baseUrl: nextBaseUrl,
+          // 切到 Strata 时顺带把它**当前加载的模型名**填上：那个名字每次加载都可能变，
+          // 留着上一个服务商的模型名只会换来一个 "model not found"。
+          ...(provider === 'strata' && strataInfo !== null
+            && typeof strataInfo.model === 'string' && strataInfo.model !== ''
+            ? { model: strataInfo.model }
+            : {}),
         });
       };
 
@@ -973,6 +999,14 @@ window.__ModuleLoader__.load({
             },
             presets.map((p) => h('option', { key: p.value, value: p.value, title: p.label }, p.label)),
           ),
+          isStrata &&
+            h(
+              'span',
+              { className: strataRunning ? 'dshcw-hint' : 'dshcw-hint dshcw-statusError' },
+              strataRunning
+                ? `已发现本机 Strata（端口 ${strataInfo.port ?? '?'}${typeof strataInfo.model === 'string' && strataInfo.model !== '' ? `，模型 ${strataInfo.model}` : ''}）：密钥自动读取，不用填。`
+                : '没发现正在运行的 Strata：先在 Strata 里加载一个模型（默认端口 18500），再回来点「拉取」。',
+            ),
         ),
 
         // 关键词模式：只留上面那个下拉，下面换成一段"它到底怎么工作"的说明。
@@ -1137,7 +1171,9 @@ window.__ModuleLoader__.load({
                 ? '保存后即清除'
                 : hasStoredKey
                   ? '已保存（留空即保留）'
-                  : '本地服务可留空',
+                  : isStrata
+                    ? '留空即自动读取'
+                    : '本地服务可留空',
               // 宿主省略字段时 value 是 undefined，受控组件会警告；
               // 用 ?? '' 兜底，且不破坏「留空=保留」的字段缺失语义。
               value: value.apiKey ?? '',
@@ -1173,7 +1209,9 @@ window.__ModuleLoader__.load({
               ? '已标记为清除：点「保存」后删除；不保存直接关掉弹窗则取消。'
               : hasStoredKey
                 ? '已保存一把密钥（为安全不回显）。留空即保留；要删掉就点右侧「清除」。'
-                : '要接远程服务就填在这里（本地服务留空）。',
+                : isStrata
+                  ? '留空即可：宿主会从本机 Strata 正在跑的实例里读密钥（它每次启动都换一把，手填必然过期）。只有接别的机器上的 Strata 才需要填。'
+                  : '要接远程服务就填在这里（本地服务留空）。',
           ),
         ),
 
@@ -1232,6 +1270,8 @@ window.__ModuleLoader__.load({
             value: draft.models[role.key],
             onChange: (next) => updateRole(role.key, next),
             onApiKeyTouch: () => onTouchRole(role.key),
+            // 宿主回传的 Strata 现场（在不在跑、端口、模型）：只在 provider 选 strata 时才用得上
+            strata: draft.strata,
           }),
         ),
       );

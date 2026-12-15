@@ -41,6 +41,7 @@ DSH（DeepSeek Harness）侧边栏底部的常驻聊天栏：能聊天、会看�
 对话、视觉、Embedding 三个角色分别配置，支持：
 
 - Ollama（默认 `http://127.0.0.1:11434`）
+- 本地 Strata（默认 `http://127.0.0.1:18500`，密钥自动从本机 Strata 实例读取，不用手填）
 - OpenAI 兼容端点
 - DeepSeek 官方 API
 - OpenRouter

@@ -295,7 +295,8 @@ export async function synthesizeEdge(options) {
     socket.on('error', (error) => finish({ ok: false, error: `连接出错：${String(error.message || error)}` }));
     socket.on('close', () => {
       clearTimeout(timer);
-      if (settled !== true) finish({ ok: chunks.length > 0, error: chunks.length > 0 ? undefined : '连接提前关闭' });
+      // 没收到 `Path:turn.end` 就断了 = 音频是残的（之前把"有 chunk"当成功，结果偶尔播不出来）。
+      if (settled !== true) finish({ ok: false, error: chunks.length > 0 ? '连接提前关闭（音频没收完）' : '连接提前关闭' });
     });
   });
 

@@ -1022,13 +1022,38 @@ runtime.audio.addEventListener('ended', () => {
   if (bubbleFollowsTts === true) hideBubble();
 });
 runtime.audio.addEventListener('error', () => {
-  if (bubbleFollowsTts === true) hideBubble();
+  if (bubbleFollowsTts === true) {
+    const err = runtime.audio.error;
+    console.warn(`[pet] TTS 音频错误 ${err === null || err === undefined ? 'unknown' : `${String(err.code)} ${String(err.message)}`}`);
+    hideBubble();
+  }
 });
 
 /** 这一句的序号：连说两句时，前一句的慢响应不能把后一句顶掉。 */
 let speakSeq = 0;
 /** 当前音频的 objectURL（换句时释放，别漏内存）。 */
 let audioUrl = null;
+
+/**
+ * 读 TTS 失败响应里的原因（宿主合成失败时回 200 + JSON，页面不再当音频硬播）。
+ *
+ * @param {Response} response - fetch 的响应。
+ * @returns {Promise<string>} 人话原因（写进 pet.log）。
+ */
+async function readTtsError(response) {
+  try {
+    const raw = await response.text();
+    try {
+      const data = JSON.parse(raw);
+      if (data !== null && typeof data === 'object' && typeof data.error === 'string' && data.error !== '') return data.error;
+    } catch {
+      // 不是 JSON 就退回原文
+    }
+    return raw === '' ? `HTTP ${response.status}` : raw.slice(0, 200);
+  } catch {
+    return `HTTP ${response.status}`;
+  }
+}
 
 /**
  * 让它把这句话念出来（TTS 开关关着就只显示气泡）。
@@ -1064,6 +1089,15 @@ async function speak(text) {
     if (seq !== speakSeq) return;
     if (response.ok !== true) {
       // 合成失败：没有音频可跟，退回固定时长
+      console.warn(`[pet] TTS 失败 ${await readTtsError(response)}`);
+      bubbleFollowsTts = false;
+      showBubble(text);
+      return;
+    }
+    // 宿主失败时回的是 200 + JSON（不是音频）：别把它塞进 <audio> 静默失败
+    const contentType = String(response.headers.get('content-type') ?? '').toLowerCase();
+    if (contentType.startsWith('audio/') !== true) {
+      console.warn(`[pet] TTS 失败 ${await readTtsError(response)}`);
       bubbleFollowsTts = false;
       showBubble(text);
       return;
@@ -1080,14 +1114,19 @@ async function speak(text) {
     // 口型要用分析节点读音量：必须在 play() 之前接好；顺手把挂起的 AudioContext 唤醒
     ensureAnalyser();
     if (lip.ctx !== null && lip.ctx.state === 'suspended') void lip.ctx.resume().catch(() => {});
-    const played = await runtime.audio.play().then(() => true).catch(() => false);
+    let playError = '';
+    const played = await runtime.audio.play().then(() => true).catch((error) => {
+      playError = String(error);
+      return false;
+    });
     // 自动播放被浏览器拦掉：没有 ended 事件，退回固定时长，别让气泡挂 20 秒
     if (seq === speakSeq && played !== true) {
+      console.warn(`[pet] TTS 播放失败 ${playError === '' ? 'play() 未开始' : playError}`);
       bubbleFollowsTts = false;
       showBubble(text);
     }
   } catch (error) {
-    console.warn('[pet] TTS 失败', String(error));
+    console.warn(`[pet] TTS 失败 ${String(error)}`);
     if (seq === speakSeq) {
       bubbleFollowsTts = false;
       showBubble(text);

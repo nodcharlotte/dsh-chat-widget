@@ -16,6 +16,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { dshHomePath } from './home.js';
 import { DEFAULT_STORE_DIR } from '../store.js';
+import { strataApiKeyFor, strataSnapshot } from './strata.js';
 
 /** 对话模型的默认值。 */
 export const MODEL_DEFAULT = {
@@ -180,7 +181,14 @@ export const PET_DEFAULT = {
   ttsVolume: 1.0,
 };
 
-/** 视觉模型的默认值：**模型名留空 = 跟随对话模型**（同模型时陪看只走一次调用）。 */
+/**
+ * 视觉模型的默认值。
+ *
+ * **模型名留空 = 没配视觉模型**（陪看不启动，界面上显示"先去「模型」填 Vision 模型"），
+ * 不是"跟随对话模型" —— 这是 `screen-vision.js` / `companion.js` 的现行行为，
+ * `PLAN-watch-along.md` 里"留空即跟随"是早期设计、没有实现。
+ * 想用同一个模型看图，就把这个名字也填进来；陪看无论同不同模型都只发一次调用。
+ */
 export const VISION_DEFAULT = {
   provider: 'ollama',
   baseUrl: 'http://127.0.0.1:11434',
@@ -189,8 +197,13 @@ export const VISION_DEFAULT = {
   apiKeyEnv: '',
 };
 
-/** 允许的 provider 取值（对话 / 视觉）。 */
-const PROVIDERS = new Set(['ollama', 'openai-compatible', 'deepseek', 'openrouter']);
+/**
+ * 允许的 provider 取值（对话 / 视觉）。
+ *
+ * `strata` = 本机 Strata 桌面端加载的那个模型。它的密钥每次启动都换一把，所以走
+ * `host/strata.js` 的现场发现，不需要用户手填（见 `resolveApiKey`）。
+ */
+const PROVIDERS = new Set(['ollama', 'strata', 'openai-compatible', 'deepseek', 'openrouter']);
 
 /**
  * Embedding 的离线兜底：**BM25 关键词模式**。
@@ -483,9 +496,14 @@ export async function writeSettings(settings) {
 }
 
 /**
- * 解析最终使用哪个密钥：直接填写的优先，其次环境变量名。
- * @param {{apiKey?: string, apiKeyEnv?: string}} model - 模型配置。
- * @returns {{value: string, source: 'direct'|'env'|'none'}} 密钥与来源。
+ * 解析最终使用哪个密钥：直接填写的优先，其次环境变量名，最后（仅 `strata`）现场发现。
+ *
+ * Strata 每次加载模型都会重新生成密钥，人手填一把必然很快失效，所以它的密钥是
+ * **从本机 Strata 正在跑的实例文件里读**的（见 `host/strata.js`）。用户显式填了密钥
+ * 或指定了环境变量时仍以用户的为准 —— 这样连远程 Strata 也能接。
+ *
+ * @param {{provider?: string, baseUrl?: string, apiKey?: string, apiKeyEnv?: string}} model - 模型配置。
+ * @returns {{value: string, source: 'direct'|'env'|'strata'|'none'}} 密钥与来源。
  */
 export function resolveApiKey(model) {
   const source = model !== null && typeof model === 'object' ? model : {};
@@ -495,12 +513,20 @@ export function resolveApiKey(model) {
   if (envName !== '' && typeof process.env[envName] === 'string' && process.env[envName] !== '') {
     return { value: process.env[envName], source: 'env' };
   }
+  if (normalizeString(source.provider, '', 64) === 'strata') {
+    const found = strataApiKeyFor(normalizeString(source.baseUrl, '', 512));
+    if (found !== '') return { value: found, source: 'strata' };
+  }
   return { value: '', source: 'none' };
 }
 
 /**
  * 脱敏一份设置，供回传浏览器：密钥永不离开宿主。
  * 没有可用密钥时 `apiKey` 写空串；有密钥时**省略**该字段（前端显示"已保存，留空即保留"）。
+ *
+ * `strata` 自动发现的密钥不算「已保存」：它不来自设置文件，界面不该显示成用户存过一把，
+ * 所以那种情况仍回空串（`strata` 现场快照单独回给界面，用来显示"已发现/没发现"）。
+ *
  * @param {object} settings - 完整设置。
  * @returns {object} 脱敏设置。
  */
@@ -508,7 +534,8 @@ export function maskSettings(settings) {
   const models = {};
   for (const key of MODEL_ROLES) {
     const safe = { ...settings.models[key] };
-    if (resolveApiKey(settings.models[key]).value === '') safe.apiKey = '';
+    const resolved = resolveApiKey(settings.models[key]);
+    if (resolved.value === '' || resolved.source === 'strata') safe.apiKey = '';
     else delete safe.apiKey;
     models[key] = safe;
   }
@@ -521,6 +548,9 @@ export function maskSettings(settings) {
     store: { ...settings.store },
     // 桌宠：界面要读回这些值才能显示当前配置（漏了这一行，桌宠标签会永远显示空值）
     pet: { ...settings.pet },
+    // 本机 Strata 的现场（在不在跑、端口、加载的模型）：设置页据此给出提示，
+    // 保存时宿主会把这个键丢掉（normalizeSettings 只保留白名单字段）。
+    strata: strataSnapshot(),
   };
 }
 

@@ -37,6 +37,8 @@ function env(name, fallback) {
 
 const STATE_FILE = env('DSHCW_PET_STATE', path.join(__dirname, 'pet-state.json'));
 const PAGE_URL = env('DSHCW_PET_URL', '');
+/** 截图引擎读的打码请求文件（宿主传入；空 = 不写）。 */
+const MASK_FILE = env('DSHCW_PET_MASK', '');
 const MIN_W = 120;
 const MIN_H = 160;
 const LOG_FILE = path.join(path.dirname(STATE_FILE), 'pet.log');
@@ -121,6 +123,39 @@ function saveState(patch) {
   }, 400);
 }
 
+/**
+ * 把窗口矩形写成屏幕占比，交给截图引擎在当前帧涂掉。
+ *
+ * **显示前、拖动时就立刻写**：宿主那边 3 秒才轮询一次，桌宠刚弹出来那一两秒会被陪看拍到；
+ * 外壳自己知道窗口的真实矩形，写这个文件没有延迟。
+ *
+ * @param {object} bounds - `{x, y, width, height}`（DIP）。
+ * @returns {void}
+ */
+function writeMask(bounds) {
+  if (MASK_FILE === '') return;
+  try {
+    const { size } = screen.getPrimaryDisplay();
+    const dw = Number(size.width);
+    const dh = Number(size.height);
+    const clamp01 = (value) => Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
+    const w = clamp01(Number(bounds.width) / dw);
+    const h = clamp01(Number(bounds.height) / dh);
+    let payload = '{}';
+    if (dw > 0 && dh > 0 && w > 0.005 && h > 0.005) {
+      payload = JSON.stringify({
+        x: clamp01(Number(bounds.x) / dw),
+        y: clamp01(Number(bounds.y) / dh),
+        w,
+        h,
+      });
+    }
+    fs.writeFileSync(MASK_FILE, payload, 'utf8');
+  } catch {
+    // 写不了就算了：打码失败不影响桌宠
+  }
+}
+
 /** 首次启动的位置：屏幕右下角，竖长条（和修复包给的默认形状一致）。 */
 function defaultBounds() {
   const { workArea } = screen.getPrimaryDisplay();
@@ -153,6 +188,8 @@ app.commandLine.appendSwitch('enable-transparent-visuals');
 
 app.whenReady().then(() => {
   const bounds = state.bounds === null ? defaultBounds() : clampBounds(state.bounds);
+  // 先把打码写好再建窗：窗口一出现，陪看的截图里就已经是涂过的。
+  writeMask(bounds);
   win = new BrowserWindow({
     x: bounds.x,
     y: bounds.y,
@@ -181,12 +218,26 @@ app.whenReady().then(() => {
   // 与截图引擎里紧挨 CopyFromScreen 之后的那段 FillRectangle。
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   win.loadURL(PAGE_URL === '' ? 'about:blank' : PAGE_URL);
-  win.once('ready-to-show', () => win.show());
+  win.once('ready-to-show', () => {
+    if (win === null) return;
+    writeMask(win.getBounds());
+    win.show();
+  });
   win.on('closed', () => { win = null; });
 
-  // 几何变化（用户拖动/页面改尺寸）→ 存盘
-  win.on('move', () => { if (win !== null) saveState({ bounds: win.getBounds() }); });
-  win.on('resize', () => { if (win !== null) saveState({ bounds: win.getBounds() }); });
+  // 几何变化（用户拖动/页面改尺寸）→ 立刻换打码 + 存盘（存盘仍 400 ms 合并）
+  win.on('move', () => {
+    if (win === null) return;
+    const next = win.getBounds();
+    writeMask(next);
+    saveState({ bounds: next });
+  });
+  win.on('resize', () => {
+    if (win === null) return;
+    const next = win.getBounds();
+    writeMask(next);
+    saveState({ bounds: next });
+  });
 
   log('window ready url=' + PAGE_URL + ' bounds=' + JSON.stringify(bounds));
   win.webContents.on('did-finish-load', () => log('page loaded'));
@@ -230,6 +281,7 @@ ipcMain.handle('pet:set-bounds', (_event, rect) => {
   if (win === null || rect === null || typeof rect !== 'object') return null;
   const next = clampBounds(rect);
   win.setBounds(next);
+  writeMask(next);
   saveState({ bounds: next });
   return next;
 });

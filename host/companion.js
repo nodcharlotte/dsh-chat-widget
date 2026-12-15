@@ -285,12 +285,16 @@ export function createCompanion(deps) {
         },
       });
       state.calls += 1;
-      // 记耗时：调用的快慢直接决定"5 秒窗"实际能跑多密，之前没有实测数据只能瞎猜
+      // 记耗时：调用的快慢直接决定"5 秒窗"实际能跑多密，之前没有实测数据只能瞎猜。
+      // 每次记一行日志（一局陪看大约每 10 秒一行），换模型后"每句间隔变长"能直接看出来。
       const cost = Number(result !== null && typeof result === 'object' ? result.costMs : NaN);
       if (Number.isFinite(cost) && cost > 0) {
         state.lastCostMs = Math.round(cost);
         state.costTotalMs += state.lastCostMs;
         state.costCount += 1;
+        const avg = Math.round(state.costTotalMs / state.costCount);
+        const ok = result.ok === true ? 'ok' : `fail(${String(result.error ?? '').slice(0, 40)})`;
+        logger.info?.(`chat-widget: 陪看 #${state.calls} ${state.lastCostMs} ms，${framesWithWhere.length} 张图，${ok}，平均 ${avg} ms`);
       }
       if (visionAbort === controller) visionAbort = null;
       // 视觉调用期间开关被关/引擎被重启/**窗口切了**：这一批作废，什么都不写、不开口。
